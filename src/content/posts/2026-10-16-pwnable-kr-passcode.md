@@ -6,7 +6,7 @@ category: Security
 tags: [pwnable.kr, pwn, wargame, got-overwrite, scanf, reverse-engineering]
 ---
 
-> pwnable.kr은 합법적인 시스템 해킹 학습용 워게임이다. 이 글은 교육 목적의 풀이 기록이다.
+> pwnable.kr은 합법적인 시스템 해킹 학습용 워게임이다. 이 글은 교육 목적의 풀이 기록이며, 마지막에 같은 결함을 실제 코드·빌드에서 어떻게 막는지도 정리했다.
 
 [pwnable.kr](https://pwnable.kr) Toddler's Bottle의 `passcode`를 풀었다. "컴파일 경고는 떴지만 누가 신경 써?"라는 설명 그대로, 컴파일러 경고를 무시한 포인터 버그를 파고드는 문제다. `scanf`에 `&`를 빠뜨린 한 글자가 임의 주소 쓰기로 이어진다. [fd](/posts/2026-10-16-pwnable-kr-fd/) · [collision](/posts/2026-10-16-pwnable-kr-collision/) · [bof](/posts/2026-10-16-pwnable-kr-bof/)에 이어, REA로 주소를 확정해 풀었다.
 
@@ -111,7 +111,42 @@ enter passcode1 : Login OK!
 
 원격 `nc pwnable.kr 10004`에서 셸 권한(passcode_pwn)으로 플래그를 읽어 해결했다. 값은 가린다. pwnable.kr의 Submit flag에 직접 입력하면 점수가 올라간다.
 
-## 5. 정리
+## 5. 왜 취약한가 — 그리고 올바른 방어
+
+이 문제는 작은 실수 하나가 임의 주소 쓰기(arbitrary write)로 번지는 전형이다. 세 겹으로 막을 수 있었다.
+
+첫째, 컴파일러 경고를 무시하지 않는다. `scanf("%d", passcode1)`은 `int*`가 와야 할 자리에 `int` 값을 넘기므로, 컴파일 시 `format '%d' expects argument of type 'int *'` 경고가 반드시 뜬다. 문제 설명의 "경고는 떴지만 누가 신경 써?"가 곧 취약점의 뿌리다. 경고를 에러로 승격하면 애초에 빌드가 막힌다.
+
+```bash
+# 나쁨: 경고를 흘려보냄 → 버그가 그대로 배포
+gcc passcode.c -o passcode
+
+# 좋음: 경고를 켜고 에러로 승격 → '& 누락'이 빌드 단계에서 차단
+gcc -Wall -Wextra -Werror passcode.c -o passcode
+```
+
+둘째, 초기화되지 않은 변수를 쓰지 않는다. `passcode1`은 선언만 되고 초기화되지 않아, 직전 함수(`welcome`) 스택에 남은 `name` 버퍼 값을 그대로 물려받는다. 이 "스택 잔재 재사용"이 공격자가 쓰기 주소를 조종하는 통로가 됐다. 선언과 동시에 초기화하고, `-Wuninitialized`/정적 분석으로 걸러야 한다.
+
+```c
+// 나쁨: 초기화 안 됨 → 직전 프레임의 입력값을 상속
+int passcode1;
+scanf("%d", passcode1);     // & 도 없음
+
+// 좋음: 초기화 + 올바른 포인터 전달 + 반환값 검증
+int passcode1 = 0;
+if (scanf("%d", &passcode1) != 1) { /* 입력 오류 처리 */ }
+```
+
+셋째, 설령 버그가 남아도 완화 기법으로 악용을 끊는다. 이 익스플로잇은 GOT를 덮어 `fflush` 호출을 가로채는데, **Full RELRO**로 빌드하면 GOT가 읽기 전용이 되어 덮어쓰기 자체가 불가능하다. 여기에 PIE/ASLR까지 더하면 `0x0804c014` 같은 고정 주소 가정도 깨진다.
+
+```bash
+# GOT를 읽기 전용으로: GOT overwrite 차단
+gcc -Wl,-z,relro,-z,now -fPIE -pie passcode.c -o passcode
+```
+
+정리하면 1차 방어는 임의 주소 쓰기를 만드는 입력·포인터 오류를 없애는 것이고, RELRO·ASLR은 그래도 남은 결함의 악용을 막는 2차 방어다. 완화 기법은 코드 수정을 대신하지 못하며, 서로 다른 층으로 겹쳐 쌓아야 한다.
+
+## 6. 정리
 
 - `scanf`의 `&` 누락은 임의 주소 쓰기가 된다. 컴파일러 경고(`format '%d' expects int *`)를 무시한 대가다.
 - 초기화 안 된 `passcode1`이 직전 함수 `name` 버퍼와 스택을 공유(오프셋 96)하는 점을 REA로 확정했다.
